@@ -28,7 +28,7 @@ Ideas, suggestions and bug reports are always welcome in [Issues](../../issues) 
 - Cover hardening: on Windows 11 the cover windows use square corners and no system border, so no desktop peeks through at the edges
 - The system stays awake: no auto screen-off, no sleep, no lock while covered
 - Instant hotkey toggle: `Ctrl+Alt+M` to blackout, press again to restore
-- Accident-proof: keyboard input and Alt+F4 are swallowed; the cover never shows up in Alt+Tab or the taskbar
+- Accident-proof: the cover takes focus and swallows Alt+F4 so it cannot be closed by accident; it never shows up in Alt+Tab or the taskbar (system keys such as Win and other apps' global hotkeys still work)
 - Multi-monitor support: one black window per display
 - RGB blackout: if [OpenRGB](https://openrgb.org) is installed, all LEDs are turned off together with the screen; skipped silently otherwise (toggle in the tray menu). Works only with devices in OpenRGB's supported list (Razer/Logitech/Corsair/ASUS and mainstream motherboard lighting); niche/white-brand peripherals may not be detected — no effect, no side effects
 - Low-profile tray: a plain dark-gray icon with no tooltip; right-click menu to toggle or exit

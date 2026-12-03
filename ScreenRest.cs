@@ -7,12 +7,24 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Management;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+// Version metadata. Unsigned binaries without it look anonymous to Windows
+// (blank publisher in Task Manager) and are slightly more likely to trip
+// heuristic antivirus detection, so keep it in step with the release tag.
+[assembly: AssemblyTitle("ScreenRest")]
+[assembly: AssemblyDescription("Fake screen-off for Windows: blackout all displays while the system stays awake")]
+[assembly: AssemblyProduct("ScreenRest")]
+[assembly: AssemblyCopyright("MIT License")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 
 namespace ScreenRest
 {
@@ -52,12 +64,16 @@ namespace ScreenRest
         public const uint MOD_CONTROL = 0x0002;
         public const uint MOD_SHIFT = 0x0004;
         public const uint MOD_WIN = 0x0008;
+        public const uint MOD_NOREPEAT = 0x4000;
 
         public const int WM_HOTKEY = 0x0312;
         public const int WM_SYSCOMMAND = 0x0112;
         public const int SC_CLOSE = 0xF060;
         [DllImport("user32.dll")]
         public static extern IntPtr SetCursor(IntPtr hCursor);
+
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr hIcon);
 
         public const int WM_SETCURSOR = 0x0020;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -139,12 +155,13 @@ namespace ScreenRest
     // Borderless black window covering one display.
     internal sealed class CoverForm : Form
     {
-        private readonly Screen screen;
+        private readonly string deviceName;
 
         public CoverForm(Screen screen)
         {
-            this.screen = screen;
+            deviceName = screen.DeviceName;
             FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.Manual;
             Bounds = screen.Bounds;
             BackColor = Color.Black;
@@ -155,9 +172,9 @@ namespace ScreenRest
             Text = "ScreenRestCover";
         }
 
-        public Screen TargetScreen
+        public string DeviceName
         {
-            get { return screen; }
+            get { return deviceName; }
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -596,6 +613,9 @@ namespace ScreenRest
         private volatile string pendingBrightnessProblem;
         private bool warnedBrightnessProblem;
 
+        // Set when startup cannot finish; Main must not run a message loop then.
+        public bool StartupFailed { get; private set; }
+
         public MainContext()
         {
             hotKeyWindow = new HotKeyWindow();
@@ -635,13 +655,17 @@ namespace ScreenRest
             tray.Text = ""; // no tooltip, keep a low profile
             tray.Visible = true;
 
-            if (!Native.RegisterHotKey(hotKeyWindow.Handle, HotKeyId, HotKeyModifiers, HotKeyVk))
+            if (!Native.RegisterHotKey(hotKeyWindow.Handle, HotKeyId,
+                    HotKeyModifiers | Native.MOD_NOREPEAT, HotKeyVk))
             {
                 MessageBox.Show(
                     "Hotkey " + HotKeyLabel + " is already taken by another program.\n" +
                     "Edit HotKeyModifiers / HotKeyVk in ScreenRest.cs and rebuild.",
                     "ScreenRest", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                ExitApp();
+                tray.Visible = false;
+                tray.Dispose();
+                hotKeyWindow.DestroyHandle();
+                StartupFailed = true;
                 return;
             }
 
@@ -767,11 +791,26 @@ namespace ScreenRest
             {
                 CoverForm cover = form as CoverForm;
                 if (cover == null) continue;
-                Rectangle bounds = cover.TargetScreen.Bounds;
-                if (cover.Bounds != bounds) cover.Bounds = bounds;
+
+                // Screen objects are immutable snapshots; look the display up
+                // again so a resolution change is picked up instead of being
+                // fought by this timer.
+                Screen current = FindScreen(cover.DeviceName);
+                if (current == null) continue; // unplugged; leave it to the cover
+                if (cover.Bounds != current.Bounds) cover.Bounds = current.Bounds;
+
                 Native.SetWindowPos(cover.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
                     Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
             }
+        }
+
+        private static Screen FindScreen(string deviceName)
+        {
+            foreach (Screen screen in Screen.AllScreens)
+            {
+                if (screen.DeviceName == deviceName) return screen;
+            }
+            return null;
         }
 
         private void ShowBrightnessProblem()
@@ -801,13 +840,31 @@ namespace ScreenRest
 
         private static Icon MakeTrayIcon()
         {
-            using (Bitmap bmp = new Bitmap(16, 16))
+            // Match the shell's small-icon size so the icon is not scaled
+            // (and blurred) on high-DPI displays.
+            Size size = SystemInformation.SmallIconSize;
+            using (Bitmap bmp = new Bitmap(size.Width, size.Height))
             {
                 using (Graphics g = Graphics.FromImage(bmp))
+                using (SolidBrush brush = new SolidBrush(Color.FromArgb(96, 96, 96)))
                 {
-                    g.Clear(Color.FromArgb(64, 64, 64));
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    g.FillEllipse(brush, 1, 1, size.Width - 3, size.Height - 3);
                 }
-                return Icon.FromHandle(bmp.GetHicon());
+                IntPtr handle = bmp.GetHicon();
+                try
+                {
+                    using (Icon temp = Icon.FromHandle(handle))
+                    {
+                        return (Icon)temp.Clone();
+                    }
+                }
+                finally
+                {
+                    // Icon.FromHandle does not own the handle; the clone does.
+                    Native.DestroyIcon(handle);
+                }
             }
         }
     }
@@ -834,7 +891,11 @@ namespace ScreenRest
                 AppDomain.CurrentDomain.ProcessExit += delegate { BrightnessController.Restore(); };
                 SystemEvents.SessionEnding += delegate { BrightnessController.Restore(); };
 
-                Application.Run(new MainContext());
+                // A hotkey clash is reported by the constructor; there is no
+                // point starting a message loop after that.
+                MainContext context = new MainContext();
+                if (context.StartupFailed) return;
+                Application.Run(context);
             }
         }
 
