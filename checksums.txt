@@ -1,3 +1,0 @@
-ScreenRest.exe SHA-256:
-
-ae670fa8dfb103f151b8e9604070cfedadbe57fa1d2014589de958c0508f7df1  ScreenRest.exe

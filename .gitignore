@@ -1,0 +1,11 @@
+# Build output — produced by build.cmd and attached to GitHub Releases by CI,
+# never committed. Keeping it out of the tree stops every source change from
+# showing up as a binary diff.
+ScreenRest.exe
+checksums.txt
+*.pdb
+*.tmp
+
+# OS clutter
+Thumbs.db
+desktop.ini
