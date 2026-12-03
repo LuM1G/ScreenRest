@@ -12,7 +12,7 @@
 ## ✨ 它的直观优点
 
 - ⚡ **快**：热键一按立刻黑屏，恢复同样瞬间完成，没有动画、没有等待
-- 🪶 **小**：整个程序就是一个约 20 KB 的 exe，绿色免安装，拷到哪用到哪
+- 🪶 **小**：整个程序就是一个约 30 KB 的 exe，绿色免安装，拷到哪用到哪
 - 🎈 **简单**：双击启动、一个热键走天下，没有界面、没有设置、没有学习成本
 - 💤 **轻**：常驻内存约 25~30 MB，对 GUI 程序来说相当苗条，后台默默无闻
 - 🖥️ **多显示器**：几块屏就黑几块，整整齐齐
@@ -35,14 +35,20 @@
 
 ## 快速开始
 
-1. 下载 `ScreenRest.exe`（约 20 KB，无需安装）
+1. 下载 `ScreenRest.exe`（约 30 KB，无需安装）
 2. 双击运行，托盘出现深灰色小方块图标
 3. 按 `Ctrl+Alt+M` 进入假息屏，再按一次恢复
-4. 退出：右键托盘图标 → Exit
+4. 退出：右键托盘图标 → 退出
 
 ## 自定义热键
 
-默认热键 `Ctrl+Alt+M`。编辑 `ScreenRest.cs` 顶部的 `HotKeyModifiers` / `HotKeyVk` 常量（虚拟键码，如 `0x4D` = M），重新编译即可。
+默认热键 `Ctrl+Alt+M`。右键托盘图标 → **热键**，从预设里挑一个即可，选中立即生效，无需重启、无需编译。当前预设：`Ctrl+Alt+M`、`Ctrl+Alt+B`、`Ctrl+Shift+M`、`Ctrl+Alt+F12`、`Win+Alt+M`。若目标热键已被其他程序占用，会提示并保留原来的热键。
+
+## 托盘选项
+
+- **黑屏时降低背光**：是否把显示器硬件亮度降到 0（默认开）
+- **关闭 RGB 灯光 (OpenRGB)**：检测到 OpenRGB 时顺带灭灯（默认开）
+- **按任意键恢复**：黑屏时按任意键即恢复（默认关；开启后连按修饰键不会误触发）
 
 ## 从源码构建
 
@@ -50,12 +56,13 @@
 
 ## 工作原理
 
-- 为每块显示器创建无边框纯黑置顶窗口（`WS_EX_TOOLWINDOW`，不进 Alt+Tab），并隐藏光标
+- 为每块显示器创建无边框纯黑置顶窗口（`WS_EX_TOOLWINDOW`，不进 Alt+Tab），并隐藏光标；插拔显示器时会自动增删遮罩
 - 黑屏时先尝试用 DDC/CI 读取并保存每块屏的亮度；若仍有屏幕取不到，再走一次 WMI 兜底（作用于所有 WMI 亮度设备），把硬件亮度设为 0；恢复时写回原值
 - 原亮度临时保存在 `%LOCALAPPDATA%\ScreenRest\brightness.state`，正常恢复后立即删除；若进程被强杀，下次启动会自动还原
 - Windows 11 下通过 DWM 关闭遮罩窗的圆角与系统边框
-- 调用 `SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)` 持续压制系统空闲计时器，使 Windows 不自动关闭显示器、不睡眠、不锁屏
-- 通过 `RegisterHotKey` 注册系统级全局热键，黑屏状态下同样响应
+- 通过 `PowerCreateRequest` / `PowerSetRequest` 声明「显示器必须保持开启」，进程级生效，可在 `powercfg /requests` 里看到；若系统不支持则回退到 `SetThreadExecutionState`
+- 通过 `RegisterHotKey` 注册系统级全局热键（带 `MOD_NOREPEAT`，长按不会反复切换），黑屏状态下同样响应
+- DPI 感知由 `app.manifest` 声明（Per-Monitor V2），在创建任何窗口之前由系统应用
 
 ## 常见问题
 

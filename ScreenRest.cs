@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Reflection;
@@ -23,8 +24,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Fake screen-off for Windows: blackout all displays while the system stays awake")]
 [assembly: AssemblyProduct("ScreenRest")]
 [assembly: AssemblyCopyright("MIT License")]
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace ScreenRest
 {
@@ -40,17 +41,10 @@ namespace ScreenRest
         public static extern uint SetThreadExecutionState(uint esFlags);
 
         [DllImport("user32.dll")]
-        public static extern bool SetProcessDPIAware();
-
-        [DllImport("user32.dll")]
-        public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
-
-        [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
             int x, int y, int cx, int cy, uint uFlags);
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        public static readonly IntPtr DPI_PER_MONITOR_V2 = new IntPtr(-4);
 
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOSIZE = 0x0001;
@@ -69,11 +63,43 @@ namespace ScreenRest
         public const int WM_HOTKEY = 0x0312;
         public const int WM_SYSCOMMAND = 0x0112;
         public const int SC_CLOSE = 0xF060;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_SYSKEYDOWN = 0x0104;
         [DllImport("user32.dll")]
         public static extern IntPtr SetCursor(IntPtr hCursor);
 
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
+        // ---- power requests (process-wide, visible to powercfg /requests) ----
+        // The parameter is a REASON_CONTEXT; only its simple-string variant is
+        // used, so the struct holds Version, Flags and the string pointer.
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr PowerCreateRequest(ref REASON_CONTEXT context);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool PowerSetRequest(IntPtr request, uint type);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool PowerClearRequest(IntPtr request, uint type);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr handle);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct REASON_CONTEXT
+        {
+            public uint Version;
+            public uint Flags;
+
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string SimpleReasonString;
+        }
+
+        public const uint POWER_REQUEST_CONTEXT_VERSION = 0;
+        public const uint POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x1;
+        public const uint POWER_REQUEST_DISPLAY_REQUIRED = 0; // POWER_REQUEST_TYPE enum
+        public const uint POWER_REQUEST_SYSTEM_REQUIRED = 1;
 
         public const int WM_SETCURSOR = 0x0020;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -130,6 +156,63 @@ namespace ScreenRest
         public const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
     }
 
+    // UI strings, following the Windows display language: Chinese when the
+    // system is Chinese, English otherwise. Kept as a tiny switch instead of
+    // resource files so the build stays a single csc.exe invocation.
+    internal static class Strings
+    {
+        private static readonly bool zh =
+            CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
+
+        public static string T(string en, string cn)
+        {
+            return zh ? cn : en;
+        }
+
+        // Hotkey
+        public static string Off(object hotkey) { return T("Off", "关闭") + " (" + hotkey + ")"; }
+        public static string Restore(object hotkey) { return T("Restore", "恢复") + " (" + hotkey + ")"; }
+        public static string HotkeyMenu { get { return T("Hotkey", "热键"); } }
+        public static string HotkeyTaken
+        {
+            get
+            {
+                return T(
+                    "is already taken by another program. Pick a different hotkey from the tray menu.",
+                    "已被其他程序占用。请在托盘菜单里换一个热键。");
+            }
+        }
+
+        // Tray menu
+        public static string DimBacklight { get { return T("Dim backlight while covered", "黑屏时降低背光"); } }
+        public static string KillLeds { get { return T("Kill RGB LEDs (OpenRGB)", "关闭 RGB 灯光 (OpenRGB)"); } }
+        public static string AnyKeyWakes { get { return T("Any key restores", "按任意键恢复"); } }
+        public static string Exit { get { return T("Exit", "退出"); } }
+
+        // Balloon tips
+        public static string DimUnavailable
+        {
+            get
+            {
+                return T(
+                    "Backlight dimming is not available on this display (DDC/CI may be disabled in the monitor menu).",
+                    "此显示器不支持背光调节（显示器菜单里可能关闭了 DDC/CI）。");
+            }
+        }
+
+        public static string DimNotSaved
+        {
+            get
+            {
+                return T(
+                    "Could not save the original brightness; the backlight was left alone.",
+                    "无法保存原始亮度，已保持背光不变。");
+            }
+        }
+
+        public static string HotkeyInUseTitle { get { return "ScreenRest"; } }
+    }
+
     // Message-only window that receives the global hotkey.
     internal sealed class HotKeyWindow : NativeWindow
     {
@@ -156,6 +239,11 @@ namespace ScreenRest
     internal sealed class CoverForm : Form
     {
         private readonly string deviceName;
+
+        // Raised when a real (non-modifier) key is pressed and any-key restore
+        // is enabled. Off by default so a stray keystroke cannot uncover.
+        public event EventHandler AnyKeyPressed;
+        public bool AnyKeyEnabled { get; set; }
 
         public CoverForm(Screen screen)
         {
@@ -221,7 +309,24 @@ namespace ScreenRest
             {
                 return;
             }
+            // Optional: restore on a real key press. Modifier keys alone are
+            // ignored, otherwise Ctrl+Alt+M would trip it on the way in.
+            if (AnyKeyEnabled && (m.Msg == Native.WM_KEYDOWN || m.Msg == Native.WM_SYSKEYDOWN)
+                && !IsModifier((int)m.WParam))
+            {
+                EventHandler handler = AnyKeyPressed;
+                if (handler != null) handler(this, EventArgs.Empty);
+            }
             base.WndProc(ref m);
+        }
+
+        private static bool IsModifier(int vk)
+        {
+            return vk == 0x10 || vk == 0x11 || vk == 0x12 // Shift, Ctrl, Alt
+                || vk == 0x5B || vk == 0x5C            // LWin, RWin
+                || vk == 0xA0 || vk == 0xA1            // LShift, RShift
+                || vk == 0xA2 || vk == 0xA3            // LCtrl, RCtrl
+                || vk == 0xA4 || vk == 0xA5;           // LAlt, RAlt
         }
     }
 
@@ -318,8 +423,7 @@ namespace ScreenRest
 
                 if (saved.Count == 0)
                 {
-                    problem = "Backlight dimming is not available on this display " +
-                              "(DDC/CI may be disabled in the monitor menu).";
+                    problem = Strings.DimUnavailable;
                 }
                 else if (!SaveState(saved, saved))
                 {
@@ -330,8 +434,7 @@ namespace ScreenRest
                     {
                         Native.DestroyPhysicalMonitors((uint)monitors.Length, monitors);
                     }
-                    problem = "Could not save the original brightness; the backlight " +
-                              "was left alone.";
+                    problem = Strings.DimNotSaved;
                 }
                 else
                 {
@@ -593,46 +696,72 @@ namespace ScreenRest
 
     internal sealed class MainContext : ApplicationContext
     {
-        // ---- hotkey configuration: edit these two lines and rebuild ----
-        private const uint HotKeyModifiers = Native.MOD_CONTROL | Native.MOD_ALT;
-        private const uint HotKeyVk = 0x4D; // virtual-key code, 0x4D = 'M'
-        private const string HotKeyLabel = "Ctrl+Alt+M";
-        // ----------------------------------------------------------------
+        // Hotkey presets offered in the tray menu. Any of them can be picked at
+        // runtime, so users never have to edit source and rebuild.
+        private struct HotkeyPreset
+        {
+            public uint Modifiers;
+            public uint Vk;
+            public string Label;
+
+            public HotkeyPreset(uint modifiers, uint vk, string label)
+            {
+                Modifiers = modifiers;
+                Vk = vk;
+                Label = label;
+            }
+        }
+
+        private static readonly HotkeyPreset[] Presets = new[]
+        {
+            new HotkeyPreset(Native.MOD_CONTROL | Native.MOD_ALT, 0x4D, "Ctrl+Alt+M"),
+            new HotkeyPreset(Native.MOD_CONTROL | Native.MOD_ALT, 0x42, "Ctrl+Alt+B"),
+            new HotkeyPreset(Native.MOD_CONTROL | Native.MOD_SHIFT, 0x4D, "Ctrl+Shift+M"),
+            new HotkeyPreset(Native.MOD_CONTROL | Native.MOD_ALT, 0x7B, "Ctrl+Alt+F12"),
+            new HotkeyPreset(Native.MOD_WIN | Native.MOD_ALT, 0x4D, "Win+Alt+M"),
+        };
 
         private const int HotKeyId = 0x5C7; // any id unique within this process
 
         private readonly NotifyIcon tray;
         private readonly ToolStripMenuItem toggleItem;
+        private readonly ToolStripMenuItem hotkeyMenu;
         private readonly HotKeyWindow hotKeyWindow;
         private readonly System.Windows.Forms.Timer topMostTimer;
         private readonly ToolStripMenuItem killLedsItem;
         private readonly ToolStripMenuItem dimItem;
+        private readonly ToolStripMenuItem anyKeyItem;
         private bool covering;
         private bool killLeds = true; // turn off RGB LEDs via OpenRGB on blackout
         private bool dimBacklight = true; // drop monitor brightness while covered
+        private bool anyKeyRestores; // off by default: keep the cover stray-proof
         private volatile string pendingBrightnessProblem;
         private bool warnedBrightnessProblem;
+        private int currentPreset;
+        private IntPtr powerRequest = IntPtr.Zero;
+        private readonly SynchronizationContext uiContext;
 
         // Set when startup cannot finish; Main must not run a message loop then.
         public bool StartupFailed { get; private set; }
 
         public MainContext()
         {
+            uiContext = SynchronizationContext.Current;
             hotKeyWindow = new HotKeyWindow();
             hotKeyWindow.HotKeyPressed += OnHotKey;
 
-            toggleItem = new ToolStripMenuItem("Off (" + HotKeyLabel + ")");
+            toggleItem = new ToolStripMenuItem(Strings.Off(Presets[0].Label));
             toggleItem.Click += delegate { Toggle(); };
 
-            ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit");
+            ToolStripMenuItem exitItem = new ToolStripMenuItem(Strings.Exit);
             exitItem.Click += delegate { ExitApp(); };
 
-            killLedsItem = new ToolStripMenuItem("Kill RGB LEDs (OpenRGB)");
+            killLedsItem = new ToolStripMenuItem(Strings.KillLeds);
             killLedsItem.CheckOnClick = true;
             killLedsItem.Checked = true;
             killLedsItem.Click += delegate { killLeds = killLedsItem.Checked; };
 
-            dimItem = new ToolStripMenuItem("Dim backlight while covered");
+            dimItem = new ToolStripMenuItem(Strings.DimBacklight);
             dimItem.CheckOnClick = true;
             dimItem.Checked = true;
             dimItem.Click += delegate
@@ -642,10 +771,31 @@ namespace ScreenRest
                 else if (covering) DimBacklightNow();
             };
 
+            anyKeyItem = new ToolStripMenuItem(Strings.AnyKeyWakes);
+            anyKeyItem.CheckOnClick = true;
+            anyKeyItem.Checked = false;
+            anyKeyItem.Click += delegate
+            {
+                anyKeyRestores = anyKeyItem.Checked;
+                ApplyAnyKeyToCovers();
+            };
+
+            hotkeyMenu = new ToolStripMenuItem(Strings.HotkeyMenu);
+            for (int i = 0; i < Presets.Length; i++)
+            {
+                int index = i;
+                ToolStripMenuItem item = new ToolStripMenuItem(Presets[i].Label);
+                item.Tag = index;
+                item.Click += delegate { SwitchHotkey(index); };
+                hotkeyMenu.DropDownItems.Add(item);
+            }
+
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add(toggleItem);
+            menu.Items.Add(hotkeyMenu);
             menu.Items.Add(dimItem);
             menu.Items.Add(killLedsItem);
+            menu.Items.Add(anyKeyItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
 
@@ -655,24 +805,96 @@ namespace ScreenRest
             tray.Text = ""; // no tooltip, keep a low profile
             tray.Visible = true;
 
-            if (!Native.RegisterHotKey(hotKeyWindow.Handle, HotKeyId,
-                    HotKeyModifiers | Native.MOD_NOREPEAT, HotKeyVk))
+            if (!RegisterHotkey(0))
             {
                 MessageBox.Show(
-                    "Hotkey " + HotKeyLabel + " is already taken by another program.\n" +
-                    "Edit HotKeyModifiers / HotKeyVk in ScreenRest.cs and rebuild.",
-                    "ScreenRest", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Presets[0].Label + " " + Strings.HotkeyTaken,
+                    Strings.HotkeyInUseTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 tray.Visible = false;
                 tray.Dispose();
                 hotKeyWindow.DestroyHandle();
                 StartupFailed = true;
                 return;
             }
+            UpdateHotkeyChecks();
 
             topMostTimer = new System.Windows.Forms.Timer();
             topMostTimer.Interval = 1000;
             topMostTimer.Tick += delegate { AssertTopMost(); ShowBrightnessProblem(); };
             topMostTimer.Start();
+
+            // Displays added or removed while covered need covers too.
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        }
+
+        private bool RegisterHotkey(int index)
+        {
+            HotkeyPreset preset = Presets[index];
+            if (!Native.RegisterHotKey(hotKeyWindow.Handle, HotKeyId,
+                    preset.Modifiers | Native.MOD_NOREPEAT, preset.Vk))
+            {
+                return false;
+            }
+            currentPreset = index;
+            return true;
+        }
+
+        private void SwitchHotkey(int index)
+        {
+            if (index == currentPreset) return;
+
+            HotkeyPreset wanted = Presets[index];
+            HotkeyPreset old = Presets[currentPreset];
+
+            // An id can only be registered once, so drop the old hotkey before
+            // trying the new one, and put the old back if the new one is taken.
+            Native.UnregisterHotKey(hotKeyWindow.Handle, HotKeyId);
+            if (!Native.RegisterHotKey(hotKeyWindow.Handle, HotKeyId,
+                    wanted.Modifiers | Native.MOD_NOREPEAT, wanted.Vk))
+            {
+                Native.RegisterHotKey(hotKeyWindow.Handle, HotKeyId,
+                    old.Modifiers | Native.MOD_NOREPEAT, old.Vk);
+                MessageBox.Show(
+                    wanted.Label + " " + Strings.HotkeyTaken,
+                    Strings.HotkeyInUseTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            currentPreset = index;
+            UpdateHotkeyChecks();
+            UpdateToggleText();
+        }
+
+        private void UpdateHotkeyChecks()
+        {
+            foreach (ToolStripItem item in hotkeyMenu.DropDownItems)
+            {
+                ToolStripMenuItem menuItem = item as ToolStripMenuItem;
+                if (menuItem == null) continue;
+                menuItem.Checked = (int)menuItem.Tag == currentPreset;
+            }
+        }
+
+        private void UpdateToggleText()
+        {
+            string label = Presets[currentPreset].Label;
+            toggleItem.Text = covering ? Strings.Restore(label) : Strings.Off(label);
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            // SystemEvents raises this on its own thread; cover forms may only
+            // be touched on the UI thread.
+            if (uiContext != null) uiContext.Post(delegate { SyncCovers(); }, null);
+        }
+
+        private void ApplyAnyKeyToCovers()
+        {
+            foreach (Form form in Application.OpenForms)
+            {
+                CoverForm cover = form as CoverForm;
+                if (cover != null) cover.AnyKeyEnabled = anyKeyRestores;
+            }
         }
 
         private void OnHotKey(object sender, EventArgs e)
@@ -689,23 +911,103 @@ namespace ScreenRest
         private void Cover()
         {
             // Keep the system awake: no display-off, no sleep, no lock while covered.
-            Native.SetThreadExecutionState(
-                Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED | Native.ES_DISPLAY_REQUIRED);
+            AcquirePowerRequest();
 
             foreach (Screen screen in Screen.AllScreens)
             {
-                CoverForm cover = new CoverForm(screen);
-                cover.Show();
-                cover.Activate(); // take focus so keystrokes land on the cover
+                AddCover(screen);
             }
             covering = true;
-            toggleItem.Text = "Restore (" + HotKeyLabel + ")";
+            UpdateToggleText();
 
             // The covers are already black; dim the backlights afterwards so
             // the screen goes dark without delaying the hotkey.
             if (dimBacklight) DimBacklightNow();
 
             if (killLeds) TryKillLeds();
+        }
+
+        private void AddCover(Screen screen)
+        {
+            CoverForm cover = new CoverForm(screen);
+            cover.AnyKeyEnabled = anyKeyRestores;
+            cover.AnyKeyPressed += OnAnyKeyPressed;
+            cover.Show();
+            cover.Activate(); // take focus so keystrokes land on the cover
+        }
+
+        private void OnAnyKeyPressed(object sender, EventArgs e)
+        {
+            if (!covering) return;
+            // The key arrives inside a cover's WndProc; restoring closes and
+            // disposes that very form. Post the restore so it runs after the
+            // current message has been handled.
+            Control source = sender as Control;
+            if (source != null && source.IsHandleCreated)
+            {
+                source.BeginInvoke((MethodInvoker)delegate { if (covering) Restore(); });
+            }
+            else
+            {
+                Restore();
+            }
+        }
+
+        // Process-wide power request, visible to `powercfg /requests`. Unlike
+        // SetThreadExecutionState it is not tied to the calling thread.
+        // Falls back to SetThreadExecutionState if the request cannot be made.
+        private void AcquirePowerRequest()
+        {
+            if (powerRequest != IntPtr.Zero) return;
+            try
+            {
+                Native.REASON_CONTEXT context = new Native.REASON_CONTEXT();
+                context.Version = Native.POWER_REQUEST_CONTEXT_VERSION;
+                context.Flags = Native.POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+                context.SimpleReasonString = "ScreenRest: display kept on while covered";
+
+                IntPtr request = Native.PowerCreateRequest(ref context);
+                if (request != IntPtr.Zero
+                    && Native.PowerSetRequest(request, Native.POWER_REQUEST_DISPLAY_REQUIRED)
+                    && Native.PowerSetRequest(request, Native.POWER_REQUEST_SYSTEM_REQUIRED))
+                {
+                    powerRequest = request;
+                }
+                else if (request != IntPtr.Zero)
+                {
+                    // Created but not applied: close it and use the fallback.
+                    Native.CloseHandle(request);
+                }
+            }
+            catch (Exception) { }
+
+            if (powerRequest == IntPtr.Zero)
+            {
+                // Older Windows or a refused request: keep the original
+                // thread-scoped guard so the machine cannot sleep anyway.
+                Native.SetThreadExecutionState(
+                    Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED | Native.ES_DISPLAY_REQUIRED);
+            }
+        }
+
+        private void ReleasePowerRequest()
+        {
+            if (powerRequest != IntPtr.Zero)
+            {
+                try
+                {
+                    Native.PowerClearRequest(powerRequest, Native.POWER_REQUEST_DISPLAY_REQUIRED);
+                    Native.PowerClearRequest(powerRequest, Native.POWER_REQUEST_SYSTEM_REQUIRED);
+                }
+                catch (Exception) { }
+                finally
+                {
+                    Native.CloseHandle(powerRequest);
+                    powerRequest = IntPtr.Zero;
+                }
+            }
+            // Harmless if never set; clears the fallback path.
+            Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
         }
 
         private void DimBacklightNow()
@@ -778,10 +1080,10 @@ namespace ScreenRest
             }
 
             // Hand the idle timers back to Windows.
-            Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
+            ReleasePowerRequest();
 
             covering = false;
-            toggleItem.Text = "Off (" + HotKeyLabel + ")";
+            UpdateToggleText();
         }
 
         private void AssertTopMost()
@@ -813,6 +1115,38 @@ namespace ScreenRest
             return null;
         }
 
+        // Adds covers for displays plugged in while covered and drops covers
+        // for displays that went away. Called on the UI thread.
+        private void SyncCovers()
+        {
+            if (!covering) return;
+
+            List<string> wanted = new List<string>();
+            foreach (Screen screen in Screen.AllScreens) wanted.Add(screen.DeviceName);
+
+            List<Form> stale = new List<Form>();
+            List<string> present = new List<string>();
+            foreach (Form form in Application.OpenForms)
+            {
+                CoverForm cover = form as CoverForm;
+                if (cover == null) continue;
+                if (wanted.Contains(cover.DeviceName)) present.Add(cover.DeviceName);
+                else stale.Add(cover);
+            }
+
+            foreach (Form form in stale)
+            {
+                form.Close();
+                form.Dispose();
+            }
+
+            foreach (Screen screen in Screen.AllScreens)
+            {
+                if (present.Contains(screen.DeviceName)) continue;
+                AddCover(screen);
+            }
+        }
+
         private void ShowBrightnessProblem()
         {
             string problem = pendingBrightnessProblem;
@@ -829,6 +1163,8 @@ namespace ScreenRest
         {
             if (covering) Restore();
             else BrightnessController.Restore();
+            ReleasePowerRequest();
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             Native.UnregisterHotKey(hotKeyWindow.Handle, HotKeyId);
             if (tray != null)
             {
@@ -874,8 +1210,8 @@ namespace ScreenRest
         [STAThread]
         private static void Main()
         {
-            EnableDpiAwareness();
-
+            // DPI awareness is declared in app.manifest, so the loader applies
+            // it before any window is created.
             bool createdNew;
             using (Mutex mutex = new Mutex(true, "Local\\ScreenRest.SingleInstance", out createdNew))
             {
@@ -896,23 +1232,6 @@ namespace ScreenRest
                 MainContext context = new MainContext();
                 if (context.StartupFailed) return;
                 Application.Run(context);
-            }
-        }
-
-        private static void EnableDpiAwareness()
-        {
-            // Per-monitor v2 keeps Screen.Bounds in physical pixels on mixed-DPI setups.
-            // The API only exists on Windows 10 1703+; fall back for older systems.
-            try
-            {
-                if (!Native.SetProcessDpiAwarenessContext(Native.DPI_PER_MONITOR_V2))
-                {
-                    Native.SetProcessDPIAware();
-                }
-            }
-            catch (EntryPointNotFoundException)
-            {
-                Native.SetProcessDPIAware();
             }
         }
     }
