@@ -19,7 +19,7 @@ If you find it handy, a **Star ⭐** is appreciated. Bug reports and ideas go to
 
 ## Getting started
 
-1. Download `ScreenRest.exe` from [Releases](../../releases) (~30 KB, no installation)
+1. Download `ScreenRest.exe` (~30 KB, no installation) from [GitHub Releases](../../releases) or [Gitee Releases](https://gitee.com/LuM1G/ScreenRest/releases)
 2. Double-click to run — a small icon appears in the tray
 3. Press `Ctrl+Alt+M` to blackout, press again to restore
 4. To exit: right-click the tray icon → Exit
