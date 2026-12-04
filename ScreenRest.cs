@@ -1176,9 +1176,26 @@ namespace ScreenRest
 
         private static Icon MakeTrayIcon()
         {
-            // Match the shell's small-icon size so the icon is not scaled
-            // (and blurred) on high-DPI displays.
+            // Pick the size the shell actually asks for so the pixel-art icon
+            // is never scaled; fall back to a drawn dot if the resource is
+            // missing (e.g. a build that did not embed app.ico).
             Size size = SystemInformation.SmallIconSize;
+            try
+            {
+                using (Stream stream = typeof(MainContext).Assembly
+                    .GetManifestResourceStream("ScreenRest.app.ico"))
+                {
+                    if (stream != null)
+                    {
+                        using (Icon loaded = new Icon(stream, size))
+                        {
+                            return (Icon)loaded.Clone();
+                        }
+                    }
+                }
+            }
+            catch (Exception) { }
+
             using (Bitmap bmp = new Bitmap(size.Width, size.Height))
             {
                 using (Graphics g = Graphics.FromImage(bmp))
