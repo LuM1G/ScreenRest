@@ -19,7 +19,7 @@
 
 ## 快速开始
 
-1. 下载 `ScreenRest.exe`（约 30 KB，免安装）：[GitHub Releases](../../releases) ｜ [Gitee Releases](https://gitee.com/LuM1G/ScreenRest/releases)
+1. 下载 `ScreenRest.exe`（约 60 KB，免安装）：[GitHub Releases](../../releases) ｜ [Gitee Releases](https://gitee.com/LuM1G/ScreenRest/releases)
 2. 双击运行，托盘出现小图标
 3. 按 `Ctrl+Alt+M` 黑屏，再按一次恢复
 4. 退出：右键托盘图标 → 退出
